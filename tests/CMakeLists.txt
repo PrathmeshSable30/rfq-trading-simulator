@@ -16,7 +16,8 @@ gtest_discover_tests(unit_tests)
 if(TS_BUILD_ADAPTERS)
   add_executable(messaging_tests
     unit/event_codec_test.cpp
-    unit/event_dispatcher_test.cpp)
+    unit/event_dispatcher_test.cpp
+    unit/redis_address_test.cpp)
   target_link_libraries(messaging_tests PRIVATE rfq_messaging GTest::gtest_main)
   gtest_discover_tests(messaging_tests)
 

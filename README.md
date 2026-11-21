@@ -210,7 +210,7 @@ build/Release/rfq_gateway build/gateway.cfg localhost:9092 127.0.0.1 9100
 #                          ^config           ^kafka          ^redis    ^metrics port
 ```
 
-Use `none` for Kafka or Redis to disable them, and `0` as the metrics port to disable metrics.
+The Redis argument can include a port (`redis.local:6380`); without one it uses 6379. Use `none` for Kafka or Redis to disable them, and `0` as the metrics port to disable metrics.
 
 **Audit writer** (run from the `audit` folder):
 
@@ -247,7 +247,7 @@ SELECT count(*) FROM rfq_events;
 SELECT count(*) FROM rfq_events_dead;   -- should stay 0
 ```
 
-There is also `rfq_demo`, which drives the engine directly (no FIX) and publishes simulated RFQs to Kafka and Redis: `rfq_demo <brokers> <redis-host|none> <rfq-count> [topic]`. And `engine_bench` measures the engine alone.
+There is also `rfq_demo`, which drives the engine directly (no FIX) and publishes simulated RFQs to Kafka and Redis: `rfq_demo <brokers> <redis-host[:port]|none> <rfq-count> [topic]`. And `engine_bench` measures the engine alone.
 
 ## Observability
 

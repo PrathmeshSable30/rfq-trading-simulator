@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
   const int count = argc > 3 ? std::atoi(argv[3]) : 1000;
   const std::string topic = argc > 4 ? argv[4] : "rfq.events";
   if (count <= 0) {
-    std::fprintf(stderr, "usage: rfq_demo [brokers] [redis-host|none] [rfq-count] [topic]\n");
+    std::fprintf(stderr, "usage: rfq_demo [brokers] [redis-host[:port]|none] [rfq-count] [topic]\n");
     return 2;
   }
 
@@ -28,7 +28,10 @@ int main(int argc, char** argv) {
   try {
     kafka = std::make_shared<KafkaEventPublisher>(brokers, topic);
     consumers.push_back(kafka);
-    if (redis_host != "none") consumers.push_back(std::make_shared<RedisStateStore>(redis_host, 6379));
+    if (redis_host != "none") {
+      const auto [host, port] = parse_redis_address(redis_host);
+      consumers.push_back(std::make_shared<RedisStateStore>(host, port));
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "startup failed: %s\n", e.what());
     return 1;

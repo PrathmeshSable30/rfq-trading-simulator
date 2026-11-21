@@ -2,6 +2,7 @@
 
 #include <hiredis/hiredis.h>
 
+#include <charconv>
 #include <memory>
 #include <stdexcept>
 
@@ -19,6 +20,21 @@ std::string quotes_key(RfqId id) { return rfq_key(id) + ":quotes"; }
 std::string quote_key(QuoteId id) { return "quote:" + std::to_string(id); }
 
 }  // namespace
+
+std::pair<std::string, int> parse_redis_address(const std::string& address) {
+  const auto colon = address.find(':');
+  if (colon == std::string::npos) return {address, 6379};
+
+  const std::string host = address.substr(0, colon);
+  const char* first = address.data() + colon + 1;
+  const char* last = address.data() + address.size();
+  int port = 0;
+  const auto [ptr, ec] = std::from_chars(first, last, port);
+  if (host.empty() || ec != std::errc{} || ptr != last || port <= 0 || port > 65535) {
+    throw std::invalid_argument("redis address must be host or host:port, got '" + address + "'");
+  }
+  return {host, port};
+}
 
 RedisStateStore::RedisStateStore(const std::string& host, int port, int closed_ttl_seconds)
     : host_(host), port_(port), closed_ttl_seconds_(closed_ttl_seconds) {

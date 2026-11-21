@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "messaging/event_consumer.hpp"
@@ -8,6 +9,9 @@
 struct redisContext;
 
 namespace rfq {
+
+// Splits "host" or "host:port" (port defaults to 6379). Throws std::invalid_argument on a bad port.
+std::pair<std::string, int> parse_redis_address(const std::string& address);
 
 // Projects events into Redis hashes:
 //   rfq:{id}        state, client_id, instrument, side, qty, expires_at, executed_quote_id, ...

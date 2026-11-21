@@ -38,11 +38,11 @@ class NullLogFactory : public FIX::LogFactory {
 
 }  // namespace
 
-// rfq_gateway <fix-config> [kafka-brokers|none] [redis-host|none] [metrics-port|0]
+// rfq_gateway <fix-config> [kafka-brokers|none] [redis-host[:port]|none] [metrics-port|0]
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
-                 "usage: rfq_gateway <fix-config> [kafka-brokers|none] [redis-host|none] [metrics-port|0]\n");
+                 "usage: rfq_gateway <fix-config> [kafka-brokers|none] [redis-host[:port]|none] [metrics-port|0]\n");
     return 2;
   }
   const std::string brokers = argc > 2 ? argv[2] : "localhost:9092";
@@ -59,7 +59,10 @@ int main(int argc, char** argv) {
       kafka = std::make_shared<rfq::KafkaEventPublisher>(brokers, "rfq.events");
       consumers.push_back(kafka);
     }
-    if (redis_host != "none") consumers.push_back(std::make_shared<rfq::RedisStateStore>(redis_host, 6379));
+    if (redis_host != "none") {
+      const auto [host, port] = rfq::parse_redis_address(redis_host);
+      consumers.push_back(std::make_shared<rfq::RedisStateStore>(host, port));
+    }
 
     rfq::EventDispatcher dispatcher(consumers, 1 << 20);
 
