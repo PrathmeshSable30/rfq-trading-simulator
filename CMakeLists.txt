@@ -16,7 +16,9 @@ if(TS_SANITIZE)
     message(FATAL_ERROR "TS_SANITIZE is only supported with GCC or Clang")
   endif()
   if(TS_SANITIZE STREQUAL "address")
-    set(ts_sanitize_flags -fsanitize=address,undefined -fno-sanitize-recover=undefined)
+    # vptr is off because QuickFIX's MessageCracker downcasts a plain FIX::Message to the
+    # concrete message type before calling our handlers, which that check reports everywhere.
+    set(ts_sanitize_flags -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined)
   elseif(TS_SANITIZE STREQUAL "thread")
     set(ts_sanitize_flags -fsanitize=thread)
   else()

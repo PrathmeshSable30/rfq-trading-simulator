@@ -279,7 +279,7 @@ The metrics port is bound on all interfaces so Prometheus in Docker can reach it
 
 Tests that need the Docker stack or built binaries skip themselves when their environment variables are not set.
 
-**Sanitizers.** Configure with `-DTS_SANITIZE=address` (AddressSanitizer plus UndefinedBehaviorSanitizer) or `-DTS_SANITIZE=thread` (ThreadSanitizer), with GCC or Clang. CI builds both, runs the unit tests, and drives the real multi-threaded gateway with the load generator; any sanitizer report fails the build. The vcpkg libraries themselves are not instrumented.
+**Sanitizers.** Configure with `-DTS_SANITIZE=address` (AddressSanitizer plus UndefinedBehaviorSanitizer) or `-DTS_SANITIZE=thread` (ThreadSanitizer), with GCC or Clang. CI builds both, runs the unit tests, and drives the real multi-threaded gateway with the load generator; any sanitizer report fails the build. The vcpkg libraries themselves are not instrumented. UBSan's `vptr` check is turned off, because QuickFIX's message cracker downcasts a plain `FIX::Message` to the concrete message type by design and the check reports that on every message.
 
 Current count: 70 C++ tests (3 integration), 12 Python tests for the simulators and gateway, and 14 for the audit writer.
 
