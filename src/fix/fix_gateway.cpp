@@ -93,30 +93,59 @@ bool FixGateway::has_role(const FIX::SessionID& sid, Role role) const {
   return it != roles_.end() && it->second == role;
 }
 
-void FixGateway::send(FIX::Message& m, const FIX::SessionID& sid) { sender_(m, sid); }
+// Called with mu_ held. Messages are only queued here and sent by flush() after mu_ is released:
+// QuickFIX holds a session's lock while it calls into the gateway, and sending takes the target
+// session's lock, so sending under mu_ could deadlock against another thread (for example tick()
+// expiring an RFQ while the acceptor thread handles a message from the same client).
+void FixGateway::send(FIX::Message& m, const FIX::SessionID& sid) { outbox_.push_back({m, sid}); }
+
+// Two threads flushing at once may interleave their batches; nothing here depends on
+// ordering across handlers. A per-session send queue would be needed if that changes.
+void FixGateway::flush() {
+  std::vector<Outgoing> out;
+  {
+    std::lock_guard lock(mu_);
+    out.swap(outbox_);
+  }
+  for (Outgoing& o : out) sender_(o.message, o.to);
+}
+
+template <typename F>
+void FixGateway::serialised(F&& handler) {
+  try {
+    std::lock_guard lock(mu_);
+    handler();
+  } catch (...) {
+    flush();  // whatever was queued before the error still goes out, as it did before
+    throw;
+  }
+  flush();
+}
 
 void FixGateway::onLogon(const FIX::SessionID& sid) {
-  std::lock_guard lock(mu_);
-  if (has_role(sid, Role::Dealer)) dealers_online_[sid.getTargetCompID().getString()] = sid;
-  publish_gauges();
+  serialised([&] {
+    if (has_role(sid, Role::Dealer)) dealers_online_[sid.getTargetCompID().getString()] = sid;
+    publish_gauges();
+  });
 }
 
 void FixGateway::onLogout(const FIX::SessionID& sid) {
-  std::lock_guard lock(mu_);
-  const std::string dealer = sid.getTargetCompID().getString();
-  const auto it = dealers_online_.find(dealer);
-  if (it != dealers_online_.end() && it->second == sid) dealers_online_.erase(it);
+  serialised([&] {
+    const std::string dealer = sid.getTargetCompID().getString();
+    const auto it = dealers_online_.find(dealer);
+    if (it != dealers_online_.end() && it->second == sid) dealers_online_.erase(it);
 
-  if (has_role(sid, Role::Dealer)) {
-    // A disconnected dealer cannot confirm a trade, so its live quotes must not stay hittable.
-    const TimestampNs now = clock_();
-    for (const auto& [qid, info] : quotes_) {
-      if (info.dealer != dealer || engine_.withdraw_quote(qid, now) != ErrorCode::Ok) continue;
-      const auto rfq = rfqs_.find(info.rfq_id);
-      if (rfq != rfqs_.end()) quote_removed(rfq->second, qid, "dealer disconnected");
+    if (has_role(sid, Role::Dealer)) {
+      // A disconnected dealer cannot confirm a trade, so its live quotes must not stay hittable.
+      const TimestampNs now = clock_();
+      for (const auto& [qid, info] : quotes_) {
+        if (info.dealer != dealer || engine_.withdraw_quote(qid, now) != ErrorCode::Ok) continue;
+        const auto rfq = rfqs_.find(info.rfq_id);
+        if (rfq != rfqs_.end()) quote_removed(rfq->second, qid, "dealer disconnected");
+      }
     }
-  }
-  publish_gauges();
+    publish_gauges();
+  });
 }
 
 void FixGateway::publish_gauges() {
@@ -138,9 +167,10 @@ void FixGateway::fromApp(const FIX::Message& message, const FIX::SessionID& sid)
     }
   } timing{observer_.get(), message.getHeader().getField(FIX::FIELD::MsgType)};
 
-  std::lock_guard lock(mu_);
-  crack(message, sid);
-  publish_gauges();
+  serialised([&] {
+    crack(message, sid);
+    publish_gauges();
+  });
 }
 
 std::size_t FixGateway::open_rfqs() const {
@@ -432,18 +462,19 @@ void FixGateway::onMessage(const FIX44::QuoteCancel& m, const FIX::SessionID& si
 }
 
 void FixGateway::tick() {
-  std::lock_guard lock(mu_);
-  for (const RfqId rfq_id : engine_.expire(clock_())) {
-    const auto it = rfqs_.find(rfq_id);
-    if (it == rfqs_.end()) continue;
-    const RfqInfo& info = it->second;
-    exec_report(info.client, std::to_string(rfq_id), info.client_req_id, 'C', 'C', fix_side(info.side),
-                info.symbol, 0, 0, "RFQ expired");
-    rfq_closed(rfq_id, info, kQuoteStatusExpired, "RFQ expired");
-    if (observer_) observer_->on_expired();
-    forget(rfq_id);
-  }
-  publish_gauges();
+  serialised([&] {
+    for (const RfqId rfq_id : engine_.expire(clock_())) {
+      const auto it = rfqs_.find(rfq_id);
+      if (it == rfqs_.end()) continue;
+      const RfqInfo& info = it->second;
+      exec_report(info.client, std::to_string(rfq_id), info.client_req_id, 'C', 'C', fix_side(info.side),
+                  info.symbol, 0, 0, "RFQ expired");
+      rfq_closed(rfq_id, info, kQuoteStatusExpired, "RFQ expired");
+      if (observer_) observer_->on_expired();
+      forget(rfq_id);
+    }
+    publish_gauges();
+  });
 }
 
 }  // namespace rfq

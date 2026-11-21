@@ -86,6 +86,9 @@ class FixGateway : public FIX::Application, public FIX::MessageCracker {
 
   bool has_role(const FIX::SessionID& sid, Role role) const;
   void send(FIX::Message& m, const FIX::SessionID& sid);
+  void flush();
+  template <typename F>
+  void serialised(F&& handler);
   void reject(const FIX::SessionID& sid, const char* ref_msg_type, const std::string& reason);
   void exec_report(const FIX::SessionID& to, const std::string& order_id, const std::string& cl_ord_id,
                    char exec_type, char ord_status, char side, const std::string& symbol, Price price,
@@ -103,6 +106,11 @@ class FixGateway : public FIX::Application, public FIX::MessageCracker {
   std::map<std::string, Role> roles_;
 
   mutable std::mutex mu_;
+  struct Outgoing {
+    FIX::Message message;
+    FIX::SessionID to;
+  };
+  std::vector<Outgoing> outbox_;  // filled under mu_, sent by flush() after it is released
   std::map<std::string, FIX::SessionID> dealers_online_;
   std::unordered_map<RfqId, RfqInfo> rfqs_;
   std::unordered_map<QuoteId, QuoteInfo> quotes_;
