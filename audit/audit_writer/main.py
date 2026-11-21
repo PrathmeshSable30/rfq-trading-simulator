@@ -12,7 +12,7 @@ import time
 import psycopg
 from confluent_kafka import Consumer, KafkaError
 
-from audit_writer.projection import INSERT_DEAD, apply_event
+from audit_writer.projection import INSERT_DEAD, apply_batch, apply_event
 
 log = logging.getLogger("audit_writer")
 
@@ -34,6 +34,19 @@ def process_message(conn: psycopg.Connection, partition_key: str, offset: int, r
         with conn.transaction(), conn.cursor() as cur:
             cur.execute(INSERT_DEAD, (partition_key, offset, text, f"{type(exc).__name__}: {exc}"))
         return "dead"
+
+
+def write_batch(conn: psycopg.Connection, batch: list[tuple[str, int, bytes]]) -> list[str]:
+    """Writes a Kafka batch in one transaction. Returns an outcome per message, as process_message."""
+    try:
+        parsed = [(key, offset, json.loads(raw)) for key, offset, raw in batch]
+        return ["applied" if new else "duplicate" for new in apply_batch(conn, parsed)]
+    except psycopg.OperationalError:
+        raise
+    except (psycopg.Error, ValueError, KeyError, TypeError):
+        # Something in the batch is bad and the whole batch was rolled back. Redo it one message at
+        # a time, so only the bad message is dead-lettered.
+        return [process_message(conn, key, offset, raw) for key, offset, raw in batch]
 
 
 def run(brokers: str, topic: str, group: str, dsn: str, init_schema: bool, max_messages: int,
@@ -75,13 +88,16 @@ def run(brokers: str, topic: str, group: str, dsn: str, init_schema: bool, max_m
                     break
 
             messages = consumer.consume(num_messages=500, timeout=1.0)
+            batch = []
             for msg in messages:
                 if msg.error():
                     if msg.error().code() not in (KafkaError._PARTITION_EOF, KafkaError.UNKNOWN_TOPIC_OR_PART):
                         log.error("kafka error: %s", msg.error())
                     continue
-                key = f"{msg.topic()}:{msg.partition()}"
-                counts[process_message(conn, key, msg.offset(), msg.value())] += 1
+                batch.append((f"{msg.topic()}:{msg.partition()}", msg.offset(), msg.value()))
+            if batch:
+                for outcome in write_batch(conn, batch):
+                    counts[outcome] += 1
                 last_data = time.monotonic()
 
             # Offsets are committed only after the database writes above are durable.

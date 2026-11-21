@@ -7,7 +7,7 @@ import random
 import psycopg
 import pytest
 
-from audit_writer.main import SCHEMA_PATH, process_message
+from audit_writer.main import SCHEMA_PATH, process_message, write_batch
 
 DSN = os.environ.get("RFQ_PG_DSN")
 pytestmark = pytest.mark.skipif(DSN is None, reason="RFQ_PG_DSN not set")
@@ -59,3 +59,40 @@ def test_poison_messages_go_to_dead_letter_table(conn):
 
     assert conn.execute("SELECT count(*) FROM rfq_events_dead WHERE partition_key = %s", (key,)).fetchone()[0] == 3
     assert conn.execute("SELECT count(*) FROM rfq_events WHERE partition_key = %s", (key,)).fetchone()[0] == 0
+
+
+def lifecycle(rfq):
+    return [
+        {"type": "RFQ_CREATED", "ts": 1, "rfq_id": rfq, "client_id": "C", "instrument": "BOND",
+         "side": "BUY", "qty": 1000, "expires_at": 99},
+        {"type": "QUOTE_RECEIVED", "ts": 2, "rfq_id": rfq, "quote_id": rfq, "dealer_id": "D1",
+         "price": 100, "qty": 1000, "valid_until": 50},
+        {"type": "RFQ_EXECUTED", "ts": 3, "rfq_id": rfq, "quote_id": rfq, "dealer_id": "D1",
+         "price": 100, "qty": 1000},
+    ]
+
+
+def test_batch_is_written_and_redelivery_is_skipped(conn):
+    rfq = random.randint(10**9, 10**10)
+    key = f"test-batch-{rfq}:0"
+    batch = [(key, offset, msg(e)) for offset, e in enumerate(lifecycle(rfq))]
+
+    assert write_batch(conn, batch[:2]) == ["applied", "applied"]
+    assert write_batch(conn, batch) == ["duplicate", "duplicate", "applied"]
+
+    assert conn.execute("SELECT state FROM rfqs WHERE rfq_id = %s", (rfq,)).fetchone()[0] == "EXECUTED"
+    assert conn.execute("SELECT count(*) FROM rfq_events WHERE partition_key = %s", (key,)).fetchone()[0] == 3
+
+
+def test_bad_message_in_a_batch_is_dead_lettered_alone(conn):
+    rfq = random.randint(10**9, 10**10)
+    key = f"test-batch-dead-{rfq}:0"
+    created, quote, _ = lifecycle(rfq)
+    orphan = dict(quote, rfq_id=rfq + 1, quote_id=rfq + 1)  # RFQ never created: foreign key violation
+    batch = [(key, 0, msg(created)), (key, 1, msg(orphan)), (key, 2, b"not json"), (key, 3, msg(quote))]
+
+    assert write_batch(conn, batch) == ["applied", "dead", "dead", "applied"]
+
+    assert conn.execute("SELECT count(*) FROM rfq_events WHERE partition_key = %s", (key,)).fetchone()[0] == 2
+    assert conn.execute("SELECT count(*) FROM rfq_events_dead WHERE partition_key = %s", (key,)).fetchone()[0] == 2
+    assert conn.execute("SELECT count(*) FROM quotes WHERE rfq_id = %s", (rfq,)).fetchone()[0] == 1

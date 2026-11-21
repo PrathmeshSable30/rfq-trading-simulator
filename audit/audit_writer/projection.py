@@ -66,15 +66,45 @@ def statements_for(event: dict) -> list[Statement]:
     raise ValueError(f"unknown event type {kind!r}")
 
 
+def event_row(partition_key: str, offset: int, event: dict) -> tuple[Any, ...]:
+    return (partition_key, offset, event["rfq_id"], event["type"], event["ts"], json.dumps(event))
+
+
 def apply_event(cur, partition_key: str, offset: int, event: dict) -> bool:
     """Stores the event and updates projections. Returns False for a redelivered event."""
     statements = statements_for(event)  # validate before touching the database
 
-    cur.execute(INSERT_EVENT, (partition_key, offset, event["rfq_id"], event["type"],
-                               event["ts"], json.dumps(event)))
+    cur.execute(INSERT_EVENT, event_row(partition_key, offset, event))
     if cur.rowcount == 0:
         return False
 
     for sql, params in statements:
         cur.execute(sql, params)
     return True
+
+
+EXISTING_EVENTS = """
+SELECT partition_key, event_id FROM rfq_events
+WHERE (partition_key, event_id) IN (SELECT * FROM unnest(%s::text[], %s::bigint[]))
+"""
+
+
+def apply_batch(conn, messages: list[tuple[str, int, dict]]) -> list[bool]:
+    """apply_event for a whole batch in one transaction and few round trips.
+
+    Redelivered events are found with one query up front; the rest are sent in pipeline mode.
+    Any failure rolls back the whole batch, so the caller can retry it message by message.
+    """
+    statements = [statements_for(event) for _, _, event in messages]  # validate first
+    with conn.transaction(), conn.cursor() as cur:
+        cur.execute(EXISTING_EVENTS, ([k for k, _, _ in messages], [o for _, o, _ in messages]))
+        seen = set(cur.fetchall())
+        applied = [(key, offset) not in seen for key, offset, _ in messages]
+        with conn.pipeline():
+            for (key, offset, event), stmts, new in zip(messages, statements, applied):
+                if not new:
+                    continue
+                cur.execute(INSERT_EVENT, event_row(key, offset, event))
+                for sql, params in stmts:
+                    cur.execute(sql, params)
+    return applied

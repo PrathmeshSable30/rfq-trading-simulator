@@ -148,7 +148,7 @@ Event types: `RFQ_CREATED`, `QUOTE_RECEIVED`, `QUOTE_WITHDRAWN`, `QUOTE_SUPERSED
 ### Audit writer: [audit](audit)
 A Python Kafka consumer that writes to PostgreSQL:
 
-- **At-least-once and idempotent.** Offsets are committed only after the database write succeeds. Each event is stored under `(topic:partition, offset)`, so a redelivered message is detected and skipped.
+- **At-least-once and idempotent.** Each Kafka batch (up to 500 messages) is written in one database transaction, and offsets are committed only after it commits. Each event is stored under `(topic:partition, offset)`, so a redelivered message is detected and skipped. Every message runs in its own savepoint, so a bad one is rolled back and dead-lettered without undoing the rest of the batch.
 - **Dead letters.** A message that cannot be parsed or applied (bad JSON, unknown type, a quote for an RFQ that does not exist) goes to `rfq_events_dead` and the writer carries on. A lost database connection still stops it, so Kafka replays the messages.
 - **Projections.** Besides the append-only `rfq_events` log it maintains `rfqs`, `quotes` and `executions`. Schema: [audit/schema.sql](audit/schema.sql).
 
@@ -281,7 +281,7 @@ Tests that need the Docker stack or built binaries skip themselves when their en
 
 **Sanitizers.** Configure with `-DTS_SANITIZE=address` (AddressSanitizer plus UndefinedBehaviorSanitizer) or `-DTS_SANITIZE=thread` (ThreadSanitizer), with GCC or Clang. CI builds both, runs the unit tests, and drives the real multi-threaded gateway with the load generator; any sanitizer report fails the build. The vcpkg libraries themselves are not instrumented.
 
-Current count: 66 C++ tests (3 integration), 12 Python tests for the simulators and gateway, and 12 for the audit writer.
+Current count: 70 C++ tests (3 integration), 12 Python tests for the simulators and gateway, and 14 for the audit writer.
 
 ## Performance
 
@@ -312,7 +312,7 @@ How to read these:
 - The end-to-end figures include the single-threaded Python simulators and a dealer response delay of 0.5 to 3 ms, so they overstate what the C++ side costs.
 - These numbers were measured before the gateway started sending `QuoteStatusReport` notifications, which add one message per losing dealer per RFQ. Rerun the load generator to refresh them.
 - The CI load gate runs the gateway with Kafka and Redis off, so it checks the FIX path only. The local runs above had them connected.
-- The audit writer sustains about 130 events per second because it commits per batch and inserts row by row. It is not on the trading path, but it is the slowest stage. Batched inserts would raise it considerably.
+- The audit writer drains about 1,000 events per second (2,000 RFQ lifecycles, 6,000 events, three runs: 925 to 1,076 per second, including consumer start-up). Before it wrote each event in its own transaction, which reached about 190 per second on the same setup. It now checks a whole Kafka batch for redelivered events with one query and sends the batch in pipeline mode inside one transaction. If anything in a batch fails, the batch is rolled back and retried one message at a time, so only the bad message is dead-lettered. It is not on the trading path.
 
 ### Latency experiment: what in the FIX layer costs time
 
