@@ -96,6 +96,7 @@ Quote rules enforced by the engine:
 
 - Only dealers invited to the RFQ can quote.
 - A quote must cover the full requested size (partial fills are not supported). Sizes must be positive whole numbers: the gateway rejects `OrderQty=100.4` or a quote size of 99.6 instead of rounding them, so rounding can never let a quote pass the full-size check.
+- A dealer's own `QuoteID` must not repeat while the earlier quote is still tracked, because it is how the dealer cancels that quote. A reused id is rejected.
 - A new quote from a dealer replaces that dealer's previous active quote. The old quote is recorded as superseded, not withdrawn, and the client is told it was replaced.
 - When a dealer logs out, its live quotes are withdrawn, so a client cannot hit a price that nobody is there to honour.
 - A quote's validity is capped at the RFQ's expiry.

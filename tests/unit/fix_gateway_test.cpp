@@ -231,6 +231,26 @@ TEST_F(FixGatewayTest, ReplacedQuoteIsReportedToClientAndCannotBeHit) {
   EXPECT_EQ(to("CLIENT1", "8").size(), 1u);
 }
 
+TEST_F(FixGatewayTest, DealerCannotReuseALiveQuoteId) {
+  request("CLIENT1", "REQ-1");
+  request("CLIENT1", "REQ-2");
+  quote("DEALER1", "1", "DQ-1", 99.6);
+  quote("DEALER1", "2", "DQ-1", 99.5);  // same dealer QuoteID on another RFQ
+
+  EXPECT_EQ(to("DEALER1", "j").size(), 1u);
+  EXPECT_EQ(to("CLIENT1", "S").size(), 1u);
+
+  // Closing the first RFQ must not break the dealer's other quotes.
+  quote("DEALER1", "2", "DQ-2", 99.5);
+  hit("CLIENT1", "1");
+  FIX44::QuoteCancel cancel{FIX::QuoteID("DQ-2"), FIX::QuoteCancelType(FIX::QuoteCancelType_CANCEL_FOR_ONE_OR_MORE_SECURITIES)};
+  gateway->fromApp(cancel, sid("DEALER1"));
+  EXPECT_EQ(to("DEALER1", "j").size(), 1u);
+  const auto removed = to("CLIENT1", "AI");
+  ASSERT_EQ(removed.size(), 1u);
+  EXPECT_EQ(field(removed[0]->message, FIX::FIELD::Text), "withdrawn by dealer");
+}
+
 TEST_F(FixGatewayTest, DealerLogoutWithdrawsItsQuotes) {
   request("CLIENT1", "REQ-1");
   quote("DEALER1", "1", "DQ-1", 99.4);

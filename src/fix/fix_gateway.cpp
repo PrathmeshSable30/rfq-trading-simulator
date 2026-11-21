@@ -315,6 +315,10 @@ void FixGateway::onMessage(const FIX44::Quote& m, const FIX::SessionID& sid) {
   if (m.getFieldIfSet(valid)) valid_until = to_ns(valid.getValue());
 
   const std::string dealer = sid.getTargetCompID().getString();
+  // The dealer's QuoteID is how it cancels a quote later, so two live quotes cannot share one.
+  if (dealer_quote_index_.count({dealer, dealer_quote_id.getString()}) != 0) {
+    return reject(sid, "S", "duplicate QuoteID");
+  }
   const TimestampNs now = clock_();
 
   // A new quote replaces the dealer's live one; remember which, to tell the client after.
