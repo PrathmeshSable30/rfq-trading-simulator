@@ -36,3 +36,11 @@ if(TS_BUILD_ADAPTERS)
   target_link_libraries(integration_tests PRIVATE rfq_messaging hiredis::hiredis GTest::gtest_main)
   gtest_discover_tests(integration_tests PROPERTIES LABELS integration)
 endif()
+
+if(TS_WITH_BLAZINGMQ)
+  # The round-trip tests skip themselves unless RFQ_BMQ_BROKER is set; the unreachable-broker
+  # tests always run.
+  add_executable(blazingmq_tests integration/blazingmq_test.cpp)
+  target_link_libraries(blazingmq_tests PRIVATE rfq_blazingmq GTest::gtest_main)
+  gtest_discover_tests(blazingmq_tests PROPERTIES LABELS integration)
+endif()
