@@ -23,6 +23,10 @@
 #include "metrics/prometheus_metrics.hpp"
 #include "store/redis_state_store.hpp"
 
+#ifdef RFQ_WITH_BLAZINGMQ
+#include "messaging/blazingmq_publisher.hpp"
+#endif
+
 namespace {
 
 std::atomic<bool> g_stop{false};
@@ -39,6 +43,10 @@ class NullLogFactory : public FIX::LogFactory {
 }  // namespace
 
 // rfq_gateway <fix-config> [kafka-brokers|none] [redis-host[:port]|none] [metrics-port|0]
+//
+// When built with -DTS_WITH_BLAZINGMQ=ON, events also go to BlazingMQ if RFQ_BMQ_BROKER is set
+// (for example tcp://localhost:30114). RFQ_BMQ_QUEUE picks the queue
+// (default bmq://bmq.test.mem.priority/rfq-events).
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
@@ -63,6 +71,14 @@ int main(int argc, char** argv) {
       const auto [host, port] = rfq::parse_redis_address(redis_host);
       consumers.push_back(std::make_shared<rfq::RedisStateStore>(host, port));
     }
+#ifdef RFQ_WITH_BLAZINGMQ
+    if (const char* bmq_broker = std::getenv("RFQ_BMQ_BROKER")) {
+      const char* bmq_queue = std::getenv("RFQ_BMQ_QUEUE");
+      consumers.push_back(std::make_shared<rfq::BlazingMqEventPublisher>(
+          bmq_broker, bmq_queue != nullptr ? bmq_queue : "bmq://bmq.test.mem.priority/rfq-events"));
+      std::printf("publishing events to BlazingMQ at %s\n", bmq_broker);
+    }
+#endif
 
     rfq::EventDispatcher dispatcher(consumers, 1 << 20);
 
