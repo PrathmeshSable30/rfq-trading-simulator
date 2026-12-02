@@ -346,6 +346,7 @@ python -m sims.gateway_latency --exe build/Release/rfq_gateway --config build/ga
 - **Observer instead of a metrics dependency in the gateway.** Keeps FIX logic free of Prometheus and lets tests assert what is measured.
 - **Open-loop load generation.** The generator keeps offering load at the set rate even when replies are slow, which is how latency under pressure shows up honestly.
 - **Python for the audit writer and simulators.** Neither is latency-critical, and Python keeps them short and easy to change.
+- **BlazingMQ as an optional second event bus (in progress).** Bloomberg's open-source message queue can receive the same events as Kafka, behind the `TS_WITH_BLAZINGMQ` build option, so the two systems can be compared on the same workload. It is off by default and adds no dependencies to the normal build. Setup, design and status: [docs/blazingmq.md](docs/blazingmq.md).
 
 ## Limitations
 

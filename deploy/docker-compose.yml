@@ -55,5 +55,22 @@ services:
     depends_on:
       - prometheus
 
+  # BlazingMQ broker, single node, for the optional BlazingMQ event bus (docs/blazingmq.md).
+  # Starts only with:  docker compose -f deploy/docker-compose.yml --profile blazingmq up -d blazingmq
+  # The image is built from Bloomberg's repository at a pinned release. The first build compiles
+  # BDE and BlazingMQ from source and takes a long time; later starts reuse the image.
+  blazingmq:
+    profiles: ["blazingmq"]
+    image: rfq-bmqbrkr:v0.95.28
+    build:
+      context: https://github.com/bloomberg/blazingmq.git#v0.95.28
+      dockerfile: docker/Dockerfile
+    platform: linux/amd64
+    command: "/usr/local/bin/bmqbrkr /etc/local/bmq"
+    volumes:
+      - ./blazingmq/config:/etc/local/bmq:ro
+    ports:
+      - "30114:30114"
+
 volumes:
   pgdata:
