@@ -164,11 +164,36 @@ post will be built on.
 - Kafka keeps ordering per partition; how does BlazingMQ keep ordering, and what breaks it?
 - In-memory versus persistent domains: what do you trade?
 
+## How the build finds BlazingMQ
+
+libbmq's installed CMake package does not work as-is from another project. `CMakeLists.txt` and
+`cmake/blazingmq/` handle four gaps, each explained in a comment where it is fixed:
+
+1. **`lib64` folders.** BlazingMQ's script installs BDE and NTF into `lib64`, which CMake skips
+   on Debian and Ubuntu. The build turns that search back on.
+2. **`zlib`.** libbmq asks for a package named `zlib`; BlazingMQ's own build maps that name to
+   the system zlib, and `cmake/blazingmq/zlib-config.cmake` does the same.
+3. **`ntc` (NTF).** NTF's installed CMake files point at the wrong folder, so
+   `cmake/blazingmq/ntc-config.cmake` finds NTF through pkg-config, as BlazingMQ itself does,
+   and links its static libraries in dependency order.
+4. **`bmq-flags`.** An empty placeholder target BlazingMQ's build does not install; the build
+   adds an empty stand-in.
+
+And one rule BDE enforces at link time: **code that includes BDE headers must use the C++
+standard BDE was built with.** BlazingMQ's script builds BDE as C++23, so `rfq_blazingmq` is
+compiled as C++23 (`TS_BLAZINGMQ_CXX_STANDARD`) while the rest of the project stays on C++20.
+That works because only the two BlazingMQ `.cpp` files include BDE headers: the pimpl design
+is what makes this possible. If you build BDE differently, set `TS_BLAZINGMQ_CXX_STANDARD` to
+match; a linker error about `bsls_libraryfeatures_CPP20_ABI` (or another number) means a mismatch.
+
+All of this was checked against BlazingMQ `v0.95.28` built with `bin/build-ubuntu.sh` on
+Ubuntu 24.04 with GCC 13: the BlazingMQ library, consumer app and tests compile and link, and a
+session to an unreachable broker with a 5-second connect timeout fails with `TIMEOUT` after 5 s.
+
 ## Known risks
 
-- **ABI and compiler settings.** BlazingMQ and BDE are built by their own scripts. Build this
-  project with the same compiler. If linking fails with `BloombergLP::` symbols, check that the
-  C++ standard and BDE build flags match the ones BlazingMQ was built with.
+- **Linking next to vcpkg packages.** NTF links the system OpenSSL and zlib. If another vcpkg
+  package in the gateway brings its own OpenSSL, watch for duplicate-symbol link errors.
 - **The Docker image is large and slow to build the first time**, because it compiles BDE and
   BlazingMQ from source.
 - The broker config in `deploy/blazingmq/config` comes from BlazingMQ's single-node example

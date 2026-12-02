@@ -86,7 +86,24 @@ if(TS_BUILD_ADAPTERS)
 
   if(TS_WITH_BLAZINGMQ)
     # Installed by: cmake --install <blazingmq-build> --prefix <dir> --component bmq (and bmq-headers).
-    # Point CMAKE_PREFIX_PATH at that prefix and at the BDE and NTF install prefixes.
+    # Point CMAKE_PREFIX_PATH at that prefix (BlazingMQ's build script installs BDE and NTF there too).
+    #
+    # On Debian and Ubuntu, CMake skips lib64 folders when looking for packages, but BlazingMQ's
+    # build installs BDE and NTF into lib64, so turn that search back on.
+    set_property(GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS TRUE)
+    # libbmq's package needs packages named "zlib" and "ntc" that are not usable as installed;
+    # cmake/blazingmq/ provides both (see the comments in those files).
+    set(zlib_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cmake/blazingmq)
+    set(ntc_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cmake/blazingmq)
+    # NTF is found through pkg-config, like BlazingMQ's own build does.
+    foreach(prefix IN LISTS CMAKE_PREFIX_PATH)
+      set(ENV{PKG_CONFIG_PATH} "${prefix}/lib64/pkgconfig:${prefix}/lib/pkgconfig:$ENV{PKG_CONFIG_PATH}")
+    endforeach()
+    # libbmq's exported targets also link "bmq-flags", an empty placeholder BlazingMQ's build uses
+    # for its own warning flags and does not install. An empty stand-in is all users need.
+    if(NOT TARGET bmq-flags)
+      add_library(bmq-flags INTERFACE IMPORTED)
+    endif()
     find_package(bmq CONFIG REQUIRED)
 
     # The BlazingMQ code lives in its own library, and only its .cpp files include BlazingMQ
@@ -95,6 +112,11 @@ if(TS_BUILD_ADAPTERS)
       src/messaging/blazingmq_publisher.cpp
       src/messaging/blazingmq_reader.cpp)
     target_link_libraries(rfq_blazingmq PUBLIC rfq_messaging PRIVATE bmq)
+    # BDE checks at link time that code including its headers uses the C++ standard BDE was built
+    # with (an undefined bsls_libraryfeatures_CPP<NN>_ABI symbol means a mismatch). BlazingMQ's
+    # build script builds BDE as C++23. Only this library includes BDE headers, so only it needs it.
+    set(TS_BLAZINGMQ_CXX_STANDARD 23 CACHE STRING "C++ standard BDE/BlazingMQ were built with")
+    target_compile_features(rfq_blazingmq PRIVATE cxx_std_${TS_BLAZINGMQ_CXX_STANDARD})
     ts_warnings(rfq_blazingmq)
 
     add_executable(rfq_bmq_consumer src/apps/rfq_bmq_consumer.cpp)
