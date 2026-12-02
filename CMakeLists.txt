@@ -29,6 +29,13 @@ if(TS_SANITIZE)
 endif()
 option(TS_BUILD_ADAPTERS "Build Kafka/Redis adapters (needs vcpkg dependencies)" ON)
 
+# BlazingMQ (Bloomberg's message queue) as an optional event bus next to Kafka. Off by default:
+# it needs a separately built and installed BlazingMQ client library. See docs/blazingmq.md.
+option(TS_WITH_BLAZINGMQ "Build the BlazingMQ event publisher (needs an installed libbmq)" OFF)
+if(TS_WITH_BLAZINGMQ AND NOT TS_BUILD_ADAPTERS)
+  message(FATAL_ERROR "TS_WITH_BLAZINGMQ needs TS_BUILD_ADAPTERS=ON")
+endif()
+
 function(ts_warnings target)
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4 /permissive-)
@@ -77,8 +84,29 @@ if(TS_BUILD_ADAPTERS)
   target_include_directories(rfq_metrics PUBLIC src)
   ts_warnings(rfq_metrics)
 
+  if(TS_WITH_BLAZINGMQ)
+    # Installed by: cmake --install <blazingmq-build> --prefix <dir> --component bmq (and bmq-headers).
+    # Point CMAKE_PREFIX_PATH at that prefix and at the BDE and NTF install prefixes.
+    find_package(bmq CONFIG REQUIRED)
+
+    # The BlazingMQ code lives in its own library, and only its .cpp files include BlazingMQ
+    # headers, so the rest of the project never sees BDE types.
+    add_library(rfq_blazingmq
+      src/messaging/blazingmq_publisher.cpp
+      src/messaging/blazingmq_reader.cpp)
+    target_link_libraries(rfq_blazingmq PUBLIC rfq_messaging PRIVATE bmq)
+    ts_warnings(rfq_blazingmq)
+
+    add_executable(rfq_bmq_consumer src/apps/rfq_bmq_consumer.cpp)
+    target_link_libraries(rfq_bmq_consumer PRIVATE rfq_blazingmq)
+  endif()
+
   add_executable(rfq_gateway src/apps/rfq_gateway.cpp)
   target_link_libraries(rfq_gateway PRIVATE rfq_fix rfq_messaging rfq_metrics prometheus-cpp::pull)
+  if(TS_WITH_BLAZINGMQ)
+    target_link_libraries(rfq_gateway PRIVATE rfq_blazingmq)
+    target_compile_definitions(rfq_gateway PRIVATE RFQ_WITH_BLAZINGMQ)
+  endif()
 
   configure_file(config/gateway.cfg.in ${CMAKE_BINARY_DIR}/gateway.cfg @ONLY)
 endif()
