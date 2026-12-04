@@ -121,6 +121,11 @@ if(TS_BUILD_ADAPTERS)
 
     add_executable(rfq_bmq_consumer src/apps/rfq_bmq_consumer.cpp)
     target_link_libraries(rfq_bmq_consumer PRIVATE rfq_blazingmq)
+
+    # Kafka vs BlazingMQ on the same events (README, "Kafka vs BlazingMQ").
+    add_executable(rfq_bus_bench src/apps/rfq_bus_bench.cpp)
+    target_link_libraries(rfq_bus_bench PRIVATE rfq_blazingmq rfq_messaging RdKafka::rdkafka++)
+    ts_warnings(rfq_bus_bench)
   endif()
 
   add_executable(rfq_gateway src/apps/rfq_gateway.cpp)
