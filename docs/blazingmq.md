@@ -183,6 +183,9 @@ Measure both under the same load (for example 450 RFQs/s, like the README's Kafk
 Put the results in the README, with how you measured them. This table is what the LinkedIn
 post will be built on.
 
+**Results:** README, "Kafka vs BlazingMQ on the same events", measured with
+`src/apps/rfq_bus_bench.cpp` and `bench/bus_compare.sh`.
+
 ## Questions to be ready for
 
 - Why keep BlazingMQ behind pimpl instead of including its headers in the `.hpp`?

@@ -336,6 +336,59 @@ Caveats: three short runs on a busy Windows desktop are noisy (the default's p50
 python -m sims.gateway_latency --exe build/Release/rfq_gateway --config build/gateway.cfg --repeat 3
 ```
 
+### Kafka vs BlazingMQ on the same events
+
+[src/apps/rfq_bus_bench.cpp](src/apps/rfq_bus_bench.cpp) sends the gateway's JSON events through the gateway's own `KafkaEventPublisher` and `BlazingMqEventPublisher`, at a fixed rate (open loop), with a consumer reading in the same process. [bench/bus_compare.sh](bench/bus_compare.sh) runs every case below.
+
+- **Publish latency** is the time inside `on_event()`, which is what the event dispatcher waits for.
+- **End-to-end latency** runs from a timestamp taken just before `on_event()` to the moment the consumer has decoded the event. Producer and consumer share one clock.
+- **Lost** is Kafka delivery failures, or BlazingMQ NACKs.
+- Every run uses a fresh topic or queue. One warm-up event must arrive before timing starts, so topic creation and partition assignment are not counted.
+- 2,700 events/s is the event rate of 450 RFQs/s: each executed RFQ produces 6 events with 4 dealers.
+
+**Steady load, 2,700 events/s for 20 s** (54,000 events, three runs, ranges across runs):
+
+| Bus | Publish p50 | Publish p99 | End-to-end p50 | End-to-end p99 | Lost |
+|---|---|---|---|---|---|
+| Kafka | 28 to 31 µs | 116 to 146 µs | 1.5 to 2.2 ms | 5.7 to 11.0 ms | 0 |
+| BlazingMQ, in-memory queue | 32 µs | 71 to 106 µs | 0.39 ms | 1.1 to 15.2 ms | 0 |
+| BlazingMQ, persistent queue | 32 to 33 µs | 66 to 112 µs | 0.38 to 0.39 ms | 1.2 to 2.1 ms | 0 |
+
+**Raising the rate** (10 s per run, one run each). The table shows events lost, and the end-to-end p50.
+
+| Events/s | Kafka | BlazingMQ in-memory | BlazingMQ persistent |
+|---|---|---|---|
+| 5,000 | 0 lost, 1.5 ms | 1,499 lost, 0.5 ms | 0 lost, 0.5 ms |
+| 10,000 | 0 lost, 1.3 ms | 4,497 lost, 0.7 ms | 10,336 lost, 0.6 ms |
+| 20,000 | 0 lost, 1.6 ms | 75,636 lost, 1.5 s | 15,006 lost, 25 ms |
+| 40,000 | 0 lost, 1.3 ms | backlog, results incomplete | backlog, results incomplete |
+
+**Consumer stopped** (2,700 events/s for 5 s with nobody reading, then a consumer starts):
+
+| Bus | Kept for the late consumer | Lost |
+|---|---|---|
+| Kafka | 13,500 of 13,500 | 0 |
+| BlazingMQ, in-memory or persistent | 1,001 of 13,500 | 12,499 (NACKed with `LIMIT_MESSAGES`) |
+
+How to read these:
+
+- **At the gateway's load, publishing costs the same on both,** about 30 µs at p50. Both publishers hand the message to a client library that sends it on another thread.
+- **BlazingMQ delivers about four times faster at p50** (0.39 ms against 1.5 to 2.2 ms). Likely reasons, not separately measured: Kafka's producer waits up to `linger.ms=1` to batch and its consumer fetches in batches, while BlazingMQ's broker pushes messages to the consumer; and Kafka's traffic also crosses Docker's port forwarding (see the caveats). The p99 values vary a lot between runs on both, so they show the tail exists, not a precise winner.
+- **The BlazingMQ losses come from the queue's size limit, not the broker's speed.** The test domains cap each queue at 1,000 messages. When the consumer falls even 1,000 messages behind, every further message is NACKed. Kafka keeps everything on disk until its retention time runs out, so a slow consumer only adds delay. The same limit explains the consumer-stopped result, for both domains. Raising the queue limits in the domain config would be needed to measure the broker's real throughput limit.
+- **The BlazingMQ consumer is the side that falls behind.** It reads synchronously, one event at a time, from a single thread. Its exact bottleneck has not been profiled.
+- **Kafka deletes by retention, BlazingMQ by confirmation.** Kafka is a log: everything is kept for a set time and every consumer group reads all of it. BlazingMQ is a queue: a message is gone once a consumer confirms it, and a full queue rejects new messages.
+
+Setup and caveats:
+
+- Everything ran on one laptop: WSL2 Ubuntu 26.04 with 8 cores and 5 GB of RAM.
+- Kafka 3.8.0 is a single node with one partition and default settings, running in Docker Desktop. BlazingMQ v0.95.28 is a single-node Release build running directly in WSL. So Kafka's traffic goes through Docker's port forwarding, which adds some latency that BlazingMQ does not pay.
+- The client libraries were Release builds: librdkafka from vcpkg, libbmq built with `-O2`. Kafka's producer used `enable.idempotence=true` and `linger.ms=1`; its consumer used default settings.
+- The ramp and consumer-stopped cases are single runs.
+
+```bash
+bench/bus_compare.sh build-rel   # needs Kafka on :9092 and a BlazingMQ broker on :30114
+```
+
 ## Design decisions
 
 - **Engine without I/O.** All time comes in as a parameter and all output goes to a sink, so the core is deterministic, fast and testable. The gateway adds the one mutex needed for threads.
@@ -346,7 +399,7 @@ python -m sims.gateway_latency --exe build/Release/rfq_gateway --config build/ga
 - **Observer instead of a metrics dependency in the gateway.** Keeps FIX logic free of Prometheus and lets tests assert what is measured.
 - **Open-loop load generation.** The generator keeps offering load at the set rate even when replies are slow, which is how latency under pressure shows up honestly.
 - **Python for the audit writer and simulators.** Neither is latency-critical, and Python keeps them short and easy to change.
-- **BlazingMQ as an optional second event bus (in progress).** Bloomberg's open-source message queue can receive the same events as Kafka, behind the `TS_WITH_BLAZINGMQ` build option, so the two systems can be compared on the same workload. It is off by default and adds no dependencies to the normal build. Setup, design and status: [docs/blazingmq.md](docs/blazingmq.md).
+- **BlazingMQ as an optional second event bus.** Bloomberg's open-source message queue receives the same events as Kafka, behind the `TS_WITH_BLAZINGMQ` build option, with ACK/NACK tracking exported as `rfq_bmq_post_failures_total`. It is off by default and adds no dependencies to the normal build. The comparison with Kafka is in [Performance](#kafka-vs-blazingmq-on-the-same-events); setup and design are in [docs/blazingmq.md](docs/blazingmq.md).
 
 ## Limitations
 
@@ -369,8 +422,8 @@ src/
   messaging/     event codec, dispatcher queue, Kafka publisher
   store/         Redis state projection
   metrics/       Prometheus metrics
-  apps/          rfq_gateway (main service) and rfq_demo
-bench/           engine micro-benchmark
+  apps/          rfq_gateway (main service), rfq_demo, and with BlazingMQ: rfq_bmq_consumer, rfq_bus_bench
+bench/           engine micro-benchmark, Kafka vs BlazingMQ script
 config/          FIX session template (rendered into build/gateway.cfg)
 audit/           Kafka to PostgreSQL writer, schema, tests
 sims/            FIX client library, dealer simulator, load generator, tests
