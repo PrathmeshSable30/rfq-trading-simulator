@@ -1,7 +1,10 @@
 #include "messaging/blazingmq_reader.hpp"
 
+#include <chrono>
 #include <deque>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 
 #include "messaging/event_codec.hpp"
 
@@ -18,6 +21,7 @@
 #include <bmqa_session.h>
 #include <bmqt_messageeventtype.h>
 #include <bmqt_queueflags.h>
+#include <bmqt_resultcode.h>
 #include <bmqt_sessionoptions.h>
 #include <bsls_timeinterval.h>
 
@@ -25,47 +29,118 @@ namespace rfq {
 
 using namespace BloombergLP;
 
-// ============================================================================
-// YOUR TASK (see docs/blazingmq.md, milestone 2). Implement the steps marked TODO.
-// ============================================================================
+namespace {
+
+// Same reason as in the publisher: fail in seconds, not a minute, when the broker is down.
+constexpr int kConnectTimeoutSeconds = 5;
+
+bmqt::SessionOptions session_options(const std::string& broker_uri) {
+  bmqt::SessionOptions options;
+  options.setBrokerUri(broker_uri.c_str());
+  options.setConnectTimeout(bsls::TimeInterval(kConnectTimeoutSeconds));
+  return options;
+}
+
+}  // namespace
 
 struct BlazingMqEventReader::Impl {
-  // TODO(1): add the members you need: a bmqa::Session, a bmqa::QueueId, and a buffer of
-  //   events already decoded but not yet returned (one BlazingMQ event can carry several
-  //   messages, while next() returns one at a time).
+  Impl(const std::string& broker_uri, std::string queue)
+      : session(session_options(broker_uri)), queue_uri(std::move(queue)) {}
+
+  // Decodes every message of one PUSH event into `pending` and confirms them all.
+  void read(const bmqa::MessageEvent& push) {
+    bmqa::ConfirmEventBuilder confirms;
+    session.loadConfirmEventBuilder(&confirms);
+
+    bmqa::MessageIterator it = push.messageIterator();
+    while (it.nextMessage()) {
+      const bmqa::Message& message = it.message();
+      bdlbb::Blob blob;
+      std::optional<Event> event;
+      if (message.getData(&blob) == 0) {
+        std::string json(static_cast<std::size_t>(blob.length()), '\0');
+        bdlbb::BlobUtil::copy(json.data(), blob, 0, blob.length());
+        event = decode(json);
+      }
+      if (event) {
+        pending.push_back(std::move(*event));
+      } else {
+        ++malformed;  // confirmed below anyway: a bad message would only be redelivered forever
+      }
+      if (confirms.addMessageConfirmation(message) != bmqt::EventBuilderResult::e_SUCCESS) {
+        throw std::runtime_error("BlazingMQ: cannot add a confirmation for a message");
+      }
+    }
+
+    // One CONFIRM per batch, not per message. Until the broker gets it, the messages stay in
+    // the queue and are redelivered if this process dies: at-least-once delivery.
+    const int rc = session.confirmMessages(&confirms);
+    if (rc != 0) {
+      throw std::runtime_error(
+          std::string("BlazingMQ: cannot confirm messages: ") +
+          bmqt::GenericResult::toAscii(static_cast<bmqt::GenericResult::Enum>(rc)));
+    }
+  }
+
+  // No event handler: synchronous mode, where next() pulls events with nextEvent().
+  bmqa::Session session;
+  bmqa::QueueId queue_id{1};
+  std::string queue_uri;
+  // One PUSH event can carry many messages, but next() returns one event at a time.
   std::deque<Event> pending;
   std::uint64_t malformed{0};
 };
 
 BlazingMqEventReader::BlazingMqEventReader(const std::string& broker_uri,
                                            const std::string& queue_uri)
-    : impl_(std::make_unique<Impl>()) {
-  // TODO(2): start a session WITHOUT an event handler. That puts it in synchronous mode,
-  //   where you pull events yourself with session.nextEvent(timeout).
-  // TODO(3): open `queue_uri` with bmqt::QueueFlags::e_READ. Throw std::runtime_error on failure,
-  //   stopping the session first.
-  (void)broker_uri;
-  (void)queue_uri;
-  throw std::logic_error("BlazingMqEventReader: not implemented yet");
+    : impl_(std::make_unique<Impl>(broker_uri, queue_uri)) {
+  // As in the publisher: if this throws, impl_ is destroyed and ~Session stops the session.
+  const int rc = impl_->session.start();
+  if (rc != 0) {
+    std::ostringstream msg;
+    msg << "BlazingMQ: cannot start a session with " << broker_uri << ": "
+        << bmqt::GenericResult::toAscii(static_cast<bmqt::GenericResult::Enum>(rc));
+    throw std::runtime_error(msg.str());
+  }
+
+  const bmqa::OpenQueueStatus status = impl_->session.openQueueSync(
+      &impl_->queue_id, queue_uri.c_str(), bmqt::QueueFlags::e_READ);
+  if (!status) {
+    std::ostringstream msg;
+    msg << "BlazingMQ: cannot open " << queue_uri << " for reading: " << status;
+    throw std::runtime_error(msg.str());
+  }
 }
 
 BlazingMqEventReader::~BlazingMqEventReader() {
-  // TODO(4): close the queue and stop the session. Must not throw.
+  // Must not throw. Messages read but not confirmed stay in the queue for the next reader.
+  impl_->session.closeQueueSync(&impl_->queue_id);
+  impl_->session.stop();
 }
 
 std::optional<Event> BlazingMqEventReader::next(std::chrono::milliseconds timeout) {
-  // TODO(5):
-  //   - if `pending` is not empty, pop and return its front.
-  //   - otherwise call session.nextEvent() with a bsls::TimeInterval built from `timeout`.
-  //   - session events (connected, disconnected, timeout...) are not messages: skip them.
-  //   - for a message event of type e_PUSH, iterate its messages: getData() into a
-  //     bdlbb::Blob, copy it into a std::string (bdlbb::BlobUtil::copy), decode() it, push
-  //     valid events into `pending` and count invalid ones in `malformed`.
-  //   - confirm every message (ConfirmEventBuilder + confirmMessages), valid or not, so the
-  //     broker can delete it. What happens to unconfirmed messages if this process crashes?
-  //   - stop waiting once `timeout` has passed in total and return nullopt.
-  (void)timeout;
-  throw std::logic_error("BlazingMqEventReader::next: not implemented yet");
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point deadline = Clock::now() + timeout;
+
+  while (impl_->pending.empty()) {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+    if (left.count() <= 0) return std::nullopt;
+
+    bsls::TimeInterval wait;
+    wait.addMilliseconds(left.count());
+    const bmqa::Event event = impl_->session.nextEvent(wait);
+
+    // Session events (timeout, connection lost, reconnected...) carry no messages. ACK and PUT
+    // events are for producers, so a reader only cares about PUSH.
+    if (!event.isMessageEvent()) continue;
+    const bmqa::MessageEvent messages = event.messageEvent();
+    if (messages.type() != bmqt::MessageEventType::e_PUSH) continue;
+    impl_->read(messages);
+  }
+
+  Event event = std::move(impl_->pending.front());
+  impl_->pending.pop_front();
+  return event;
 }
 
 std::uint64_t BlazingMqEventReader::malformed() const noexcept { return impl_->malformed; }
