@@ -72,10 +72,12 @@ int main(int argc, char** argv) {
       consumers.push_back(std::make_shared<rfq::RedisStateStore>(host, port));
     }
 #ifdef RFQ_WITH_BLAZINGMQ
+    std::shared_ptr<rfq::BlazingMqEventPublisher> bmq;
     if (const char* bmq_broker = std::getenv("RFQ_BMQ_BROKER")) {
       const char* bmq_queue = std::getenv("RFQ_BMQ_QUEUE");
-      consumers.push_back(std::make_shared<rfq::BlazingMqEventPublisher>(
-          bmq_broker, bmq_queue != nullptr ? bmq_queue : "bmq://bmq.test.mem.priority/rfq-events"));
+      bmq = std::make_shared<rfq::BlazingMqEventPublisher>(
+          bmq_broker, bmq_queue != nullptr ? bmq_queue : "bmq://bmq.test.mem.priority/rfq-events");
+      consumers.push_back(bmq);
       std::printf("publishing events to BlazingMQ at %s\n", bmq_broker);
     }
 #endif
@@ -132,6 +134,9 @@ int main(int argc, char** argv) {
         if (metrics) {
           metrics->update_dispatcher(dispatcher.dropped(), dispatcher.consumer_errors());
           if (kafka) metrics->update_kafka(kafka->delivery_failures());
+#ifdef RFQ_WITH_BLAZINGMQ
+          if (bmq) metrics->update_bmq(bmq->post_failures());
+#endif
         }
         next_stats += std::chrono::seconds(1);
       }
@@ -140,6 +145,14 @@ int main(int argc, char** argv) {
     std::printf("stopped; events dropped=%llu kafka delivery failures=%llu\n",
                 static_cast<unsigned long long>(dispatcher.dropped()),
                 static_cast<unsigned long long>(kafka ? kafka->delivery_failures() : 0));
+#ifdef RFQ_WITH_BLAZINGMQ
+    if (bmq) {
+      std::printf("blazingmq posted=%llu acked=%llu post failures=%llu\n",
+                  static_cast<unsigned long long>(bmq->posted()),
+                  static_cast<unsigned long long>(bmq->acked()),
+                  static_cast<unsigned long long>(bmq->post_failures()));
+    }
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "fatal: %s\n", e.what());
     return 1;

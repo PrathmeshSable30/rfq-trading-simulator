@@ -9,13 +9,18 @@
 // BlazingMQ client API. These are the headers the hello_world producer tutorial uses:
 // https://github.com/bloomberg/blazingmq/blob/main/src/tutorials/hello_world/producer.cpp
 #include <bmqa_closequeuestatus.h>
+#include <bmqa_messageevent.h>
 #include <bmqa_messageeventbuilder.h>
+#include <bmqa_messageiterator.h>
 #include <bmqa_openqueuestatus.h>
 #include <bmqa_queueid.h>
 #include <bmqa_session.h>
+#include <bmqt_correlationid.h>
+#include <bmqt_messageeventtype.h>
 #include <bmqt_queueflags.h>
 #include <bmqt_resultcode.h>
 #include <bmqt_sessionoptions.h>
+#include <bslma_managedptr.h>
 #include <bsls_timeinterval.h>
 
 namespace rfq {
@@ -34,19 +39,58 @@ bmqt::SessionOptions session_options(const std::string& broker_uri) {
   return options;
 }
 
+struct Counters {
+  std::atomic<std::uint64_t> posted{0};
+  std::atomic<std::uint64_t> acked{0};
+  std::atomic<std::uint64_t> post_failures{0};
+};
+
+// Giving the session an event handler puts it in asynchronous mode: BlazingMQ calls these on
+// its own thread. Without one, ACKs would pile up inside the session because nothing would ever
+// call nextEvent() to collect them.
+class AckHandler : public bmqa::SessionEventHandler {
+ public:
+  explicit AckHandler(Counters& counters) : counters_(counters) {}
+
+  // Connection lost, reconnected, and so on. The SDK reconnects by itself; this publisher only
+  // tracks ACKs.
+  void onSessionEvent(const bmqa::SessionEvent&) override {}
+
+  void onMessageEvent(const bmqa::MessageEvent& event) override {
+    if (event.type() != bmqt::MessageEventType::e_ACK) return;
+    bmqa::MessageIterator it = event.messageIterator();
+    while (it.nextMessage()) {
+      // A non-zero status is a NACK: the broker did not store the message, for example
+      // e_LIMIT_QUEUE_MESSAGES when the queue is full. The message is lost.
+      if (it.message().ackStatus() == bmqt::AckResult::e_SUCCESS) {
+        ++counters_.acked;
+      } else {
+        ++counters_.post_failures;
+      }
+    }
+  }
+
+ private:
+  Counters& counters_;
+};
+
 }  // namespace
 
 struct BlazingMqEventPublisher::Impl {
   Impl(const std::string& broker_uri, std::string queue)
-      : session(session_options(broker_uri)), queue_uri(std::move(queue)) {}
+      // The session does not own the handler (no-op deleter): Impl does. Members are destroyed
+      // in reverse order, so the session, and its threads, are gone before the handler is.
+      : handler(counters),
+        session(bslma::ManagedPtr<bmqa::SessionEventHandler>(
+                    &handler, nullptr, &bslma::ManagedPtrUtil::noOpDeleter),
+                session_options(broker_uri)),
+        queue_uri(std::move(queue)) {}
 
-  // No event handler, so the session is in synchronous mode: nothing calls back into this
-  // object from BlazingMQ's threads.
+  Counters counters;
+  AckHandler handler;
   bmqa::Session session;
   bmqa::QueueId queue_id{1};  // the correlation id only matters when several queues are open
   std::string queue_uri;
-  std::atomic<std::uint64_t> posted{0};
-  std::atomic<std::uint64_t> post_failures{0};
 };
 
 BlazingMqEventPublisher::BlazingMqEventPublisher(const std::string& broker_uri,
@@ -84,32 +128,39 @@ void BlazingMqEventPublisher::on_event(const Event& event) {
 
   bmqa::MessageEventBuilder builder;
   impl_->session.loadMessageEventBuilder(&builder);
+  bmqa::Message& message = builder.startMessage();
   // setDataRef keeps a pointer, not a copy: `payload` must outlive post(), and it does.
-  builder.startMessage().setDataRef(payload.data(), static_cast<int>(payload.size()));
+  message.setDataRef(payload.data(), static_cast<int>(payload.size()));
+  // A correlation id asks the broker for an ACK for this message. Without one, only failures
+  // come back, and those cannot be matched to a message.
+  message.setCorrelationId(bmqt::CorrelationId::autoValue());
 
   const bmqt::EventBuilderResult::Enum packed = builder.packMessage(impl_->queue_id);
   if (packed != bmqt::EventBuilderResult::e_SUCCESS) {
-    ++impl_->post_failures;
+    ++impl_->counters.post_failures;
     throw std::runtime_error(std::string("BlazingMQ: cannot pack message: ") +
                              bmqt::EventBuilderResult::toAscii(packed));
   }
 
   // post() is asynchronous: success means the SDK accepted the message, not that the broker
-  // stored it. That needs ACKs (milestone 3). e_BW_LIMIT means the SDK's outgoing buffer is full.
+  // stored it; the ACK or NACK arrives later in AckHandler. e_BW_LIMIT means the SDK's outgoing
+  // buffer is full.
   const int rc = impl_->session.post(builder.messageEvent());
   if (rc != 0) {
-    ++impl_->post_failures;
+    ++impl_->counters.post_failures;
     throw std::runtime_error(
         std::string("BlazingMQ: cannot post message: ") +
         bmqt::PostResult::toAscii(static_cast<bmqt::PostResult::Enum>(rc)));
   }
-  ++impl_->posted;
+  ++impl_->counters.posted;
 }
 
-std::uint64_t BlazingMqEventPublisher::posted() const noexcept { return impl_->posted; }
+std::uint64_t BlazingMqEventPublisher::posted() const noexcept { return impl_->counters.posted; }
+
+std::uint64_t BlazingMqEventPublisher::acked() const noexcept { return impl_->counters.acked; }
 
 std::uint64_t BlazingMqEventPublisher::post_failures() const noexcept {
-  return impl_->post_failures;
+  return impl_->counters.post_failures;
 }
 
 }  // namespace rfq

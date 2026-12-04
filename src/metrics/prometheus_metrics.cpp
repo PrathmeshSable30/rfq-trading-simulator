@@ -86,7 +86,12 @@ PrometheusMetrics::PrometheusMetrics(std::shared_ptr<prometheus::Registry> regis
                                    .Name("rfq_kafka_delivery_failures_total")
                                    .Help("Events Kafka accepted locally but could not deliver to the broker")
                                    .Register(*registry)
-                                   .Add({})) {}
+                                   .Add({})),
+      bmq_post_failures_(prometheus::BuildCounter()
+                             .Name("rfq_bmq_post_failures_total")
+                             .Help("Events BlazingMQ failed to post or the broker NACKed")
+                             .Register(*registry)
+                             .Add({})) {}
 
 void PrometheusMetrics::on_message(const char* fix_msg_type, double processing_seconds) {
   processing_family_.Add({{"msg_type", fix_msg_type}}, kProcessingBuckets).Observe(processing_seconds);
@@ -120,6 +125,13 @@ void PrometheusMetrics::update_kafka(std::uint64_t delivery_failures_total) {
     kafka_delivery_failures_.Increment(static_cast<double>(delivery_failures_total - last_kafka_failures_));
   }
   last_kafka_failures_ = delivery_failures_total;
+}
+
+void PrometheusMetrics::update_bmq(std::uint64_t post_failures_total) {
+  if (post_failures_total > last_bmq_failures_) {
+    bmq_post_failures_.Increment(static_cast<double>(post_failures_total - last_bmq_failures_));
+  }
+  last_bmq_failures_ = post_failures_total;
 }
 
 }  // namespace rfq
