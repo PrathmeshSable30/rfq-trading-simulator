@@ -87,4 +87,12 @@ TEST_F(PrometheusMetricsTest, KafkaDeliveryFailuresAreExportedAsIncreases) {
   EXPECT_TRUE(has("rfq_kafka_delivery_failures_total 5\n"));
 }
 
+TEST_F(PrometheusMetricsTest, BlazingMqPostFailuresAreExportedAsIncreases) {
+  EXPECT_TRUE(has("rfq_bmq_post_failures_total 0\n"));
+  metrics.update_bmq(2);
+  metrics.update_bmq(2);
+  metrics.update_bmq(7);
+  EXPECT_TRUE(has("rfq_bmq_post_failures_total 7\n"));
+}
+
 }  // namespace

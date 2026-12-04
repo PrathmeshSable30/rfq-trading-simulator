@@ -30,12 +30,15 @@ class BlazingMqEventPublisher : public EventConsumer {
   BlazingMqEventPublisher& operator=(const BlazingMqEventPublisher&) = delete;
 
   // Encodes `event` as JSON and posts it as one message.
-  // Throws std::runtime_error if the message cannot be packed or posted (for example the
-  // queue is full); the dispatcher catches that and counts it as a consumer error.
+  // Throws std::runtime_error if the message cannot be packed or posted locally (for example
+  // the SDK's outgoing buffer is full); the dispatcher catches that and counts it as a consumer
+  // error. A full queue on the broker is reported later, as a NACK, not here.
   void on_event(const Event& event) override;
 
-  // Messages posted successfully, and messages that failed to pack or post.
+  // Messages the SDK accepted, and of those, messages the broker ACKed (stored).
   std::uint64_t posted() const noexcept;
+  std::uint64_t acked() const noexcept;
+  // Messages that failed to pack or post, plus messages the broker NACKed. Thread-safe.
   std::uint64_t post_failures() const noexcept;
 
  private:

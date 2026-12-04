@@ -11,6 +11,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "messaging/blazingmq_publisher.hpp"
@@ -74,6 +75,13 @@ TEST(BlazingMqIntegration, EventsRoundTripInOrder) {
     BlazingMqEventPublisher publisher(broker, queue);
     for (const Event& e : sent) publisher.on_event(e);
     EXPECT_EQ(publisher.posted(), sent.size());
+
+    // Milestone 3: ACKs arrive asynchronously; every message must be ACKed, none NACKed.
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (publisher.acked() < sent.size() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_EQ(publisher.acked(), sent.size());
     EXPECT_EQ(publisher.post_failures(), 0u);
   }
 

@@ -34,6 +34,9 @@ class PrometheusMetrics : public GatewayObserver {
   // Same, for messages Kafka accepted locally but then failed to deliver to the broker.
   void update_kafka(std::uint64_t delivery_failures_total);
 
+  // Same, for BlazingMQ messages that failed to post or that the broker NACKed.
+  void update_bmq(std::uint64_t post_failures_total);
+
  private:
   std::shared_ptr<prometheus::Registry> registry_;  // keeps the metrics below alive
   prometheus::Family<prometheus::Histogram>& processing_family_;
@@ -50,9 +53,11 @@ class PrometheusMetrics : public GatewayObserver {
   prometheus::Counter& dispatcher_dropped_;
   prometheus::Counter& dispatcher_errors_;
   prometheus::Counter& kafka_delivery_failures_;
+  prometheus::Counter& bmq_post_failures_;
   std::uint64_t last_dropped_{0};
   std::uint64_t last_errors_{0};
   std::uint64_t last_kafka_failures_{0};
+  std::uint64_t last_bmq_failures_{0};
 };
 
 }  // namespace rfq
