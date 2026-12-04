@@ -87,6 +87,21 @@ docker compose -f deploy/docker-compose.yml --profile blazingmq up -d blazingmq
 The first run builds the broker image from Bloomberg's repository, which takes a long time;
 later starts are quick. The broker listens on `localhost:30114`.
 
+The image build compiles BlazingMQ with 8 parallel jobs, which runs out of memory when Docker
+has around 5 GB. In that case, run the broker that `build-ubuntu.sh` already built, with this
+project's config. Start it from a folder on the Linux filesystem: it creates a named pipe in
+its working directory, which `/mnt/c` and other Windows drives do not support.
+
+```bash
+sudo mkdir -p /var/local/bmq/logs /var/local/bmq/storage/archive   # paths from the config
+sudo chown -R "$USER" /var/local/bmq
+cd /var/local/bmq && ~/blazingmq/build/blazingmq/src/applications/bmqbrkr/bmqbrkr.tsk \
+  <path-to-this-repo>/deploy/blazingmq/config
+```
+
+If your own BDE or BlazingMQ build runs out of memory, limit the parallel jobs with
+`CMAKE_BUILD_PARALLEL_LEVEL=3`.
+
 ### 4. Run it
 
 ```bash
@@ -139,6 +154,21 @@ broker stored it. Find out how BlazingMQ confirms that:
 - Switch to `bmq.test.persistent.priority` and compare: what changes when messages are stored
   on disk?
 
+**Results** (local broker, single node, 2026-12-04):
+
+- Every posted message now gets an ACK. In the round-trip test, all 300 are ACKed and none NACKed.
+- **Full queue, no consumer.** 50 RFQs/s (about 300 events/s) into a fresh `mem.priority` queue.
+  The broker raised `CAPACITY_STATE_HIGH_WATERMARK` at 800 messages and `CAPACITY_STATE_FULL`
+  at 1,000, after about 3 s. From then on every message was NACKed with `LIMIT_MESSAGES`: 6,000
+  posted, 1,001 ACKed, 4,999 NACKed. `post()` kept returning success, so the dispatcher saw no
+  errors (`rfq_dispatcher_consumer_errors_total` stayed 0); the publisher only learns about it
+  from the NACKs, which `rfq_bmq_post_failures_total` shows. The FIX path was unaffected: all
+  1,000 RFQs executed. NACKed events are dropped, not retried.
+- **mem vs persistent.** 300 events each into a `mem.priority` and a `persistent.priority` queue
+  with no consumer, then a broker restart. The `mem` queue came back empty; the `persistent`
+  queue delivered all 300. Persistent messages are stored in the broker's journal and data files
+  (`/var/local/bmq/storage`), so they survive a broker restart; in-memory ones do not.
+
 ### Milestone 4: compare Kafka and BlazingMQ
 
 Measure both under the same load (for example 450 RFQs/s, like the README's Kafka numbers):
@@ -189,11 +219,16 @@ match; a linker error about `bsls_libraryfeatures_CPP20_ABI` (or another number)
 All of this was checked against BlazingMQ `v0.95.28` built with `bin/build-ubuntu.sh` on
 Ubuntu 24.04 with GCC 13: the BlazingMQ library, consumer app and tests compile and link, and a
 session to an unreachable broker with a 5-second connect timeout fails with `TIMEOUT` after 5 s.
+The full gateway build with the vcpkg packages, and all tests against a local broker, were then
+checked on Ubuntu 26.04 with GCC 15.
 
 ## Known risks
 
-- **Linking next to vcpkg packages.** NTF links the system OpenSSL and zlib. If another vcpkg
-  package in the gateway brings its own OpenSSL, watch for duplicate-symbol link errors.
+- **Linking next to vcpkg packages.** NTF links the system OpenSSL and zlib, and vcpkg brings
+  its own static OpenSSL. The gateway links without errors: the linker takes OpenSSL from
+  vcpkg's static libraries first, so NTF, built against the system's OpenSSL 3.5 headers, runs
+  with vcpkg's OpenSSL 3.6. That is fine within OpenSSL 3.x, and BlazingMQ over plain TCP does
+  not use TLS.
 - **The Docker image is large and slow to build the first time**, because it compiles BDE and
   BlazingMQ from source.
 - The broker config in `deploy/blazingmq/config` comes from BlazingMQ's single-node example
