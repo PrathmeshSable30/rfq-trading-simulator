@@ -113,3 +113,41 @@ TEST(BlazingMqIntegration, ConfirmedEventsAreNotRedelivered) {
   BlazingMqEventReader second(broker, queue);
   EXPECT_FALSE(second.next(1s).has_value());
 }
+
+// The broker pushes messages in batches, but next() hands them out one at a time. Events
+// still buffered in the reader when it goes away must stay in the queue for the next reader.
+TEST(BlazingMqIntegration, UnreturnedEventsAreRedelivered) {
+  const char* broker = std::getenv("RFQ_BMQ_BROKER");
+  if (broker == nullptr) GTEST_SKIP() << "RFQ_BMQ_BROKER not set";
+
+  const std::string queue = fresh_queue();
+  std::vector<Event> sent = sample_events(17);
+  sent.resize(50);  // seq 1..50
+
+  {
+    BlazingMqEventPublisher publisher(broker, queue);
+    for (const Event& e : sent) publisher.on_event(e);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (publisher.acked() < sent.size() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_EQ(publisher.acked(), sent.size());
+  }
+
+  {
+    BlazingMqEventReader first(broker, queue);
+    // Give the broker time to push a whole batch before we take one event from it.
+    std::this_thread::sleep_for(300ms);
+    const auto got = first.next(2s);
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->seq, 1u);
+  }
+
+  BlazingMqEventReader second(broker, queue);
+  std::vector<std::uint64_t> seqs;
+  while (const auto got = second.next(1s)) seqs.push_back(got->seq);
+
+  ASSERT_EQ(seqs.size(), 49u) << "events were lost or delivered twice";
+  for (std::size_t i = 0; i < seqs.size(); ++i) EXPECT_EQ(seqs[i], i + 2) << "position " << i;
+  EXPECT_EQ(second.malformed(), 0u);
+}
