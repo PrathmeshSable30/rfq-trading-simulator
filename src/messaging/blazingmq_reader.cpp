@@ -2,9 +2,11 @@
 
 #include <chrono>
 #include <deque>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "messaging/event_codec.hpp"
 
@@ -13,8 +15,8 @@
 #include <bdlbb_blob.h>
 #include <bdlbb_blobutil.h>
 #include <bmqa_closequeuestatus.h>
-#include <bmqa_confirmeventbuilder.h>
 #include <bmqa_event.h>
+#include <bmqa_message.h>
 #include <bmqa_messageiterator.h>
 #include <bmqa_openqueuestatus.h>
 #include <bmqa_queueid.h>
@@ -47,11 +49,10 @@ struct BlazingMqEventReader::Impl {
   Impl(const std::string& broker_uri, std::string queue)
       : session(session_options(broker_uri)), queue_uri(std::move(queue)) {}
 
-  // Decodes every message of one PUSH event into `pending` and confirms them all.
+  // Decodes every message of one PUSH event into `pending`. Valid events are not confirmed
+  // here: the broker may push many at once, and an event confirmed before next() has returned
+  // it would be lost if the process stopped. next() confirms each one when the caller is done.
   void read(const bmqa::MessageEvent& push) {
-    bmqa::ConfirmEventBuilder confirms;
-    session.loadConfirmEventBuilder(&confirms);
-
     bmqa::MessageIterator it = push.messageIterator();
     while (it.nextMessage()) {
       const bmqa::Message& message = it.message();
@@ -63,21 +64,22 @@ struct BlazingMqEventReader::Impl {
         event = decode(json);
       }
       if (event) {
-        pending.push_back(std::move(*event));
+        // A Message is only valid while we iterate over this PUSH; its cookie can be kept and
+        // used to confirm the message later.
+        pending.emplace_back(std::move(*event), message.confirmationCookie());
       } else {
-        ++malformed;  // confirmed below anyway: a bad message would only be redelivered forever
-      }
-      if (confirms.addMessageConfirmation(message) != bmqt::EventBuilderResult::e_SUCCESS) {
-        throw std::runtime_error("BlazingMQ: cannot add a confirmation for a message");
+        // Nobody will ever process it, and left unconfirmed it would be redelivered forever.
+        ++malformed;
+        confirm(message.confirmationCookie());
       }
     }
+  }
 
-    // One CONFIRM per batch, not per message. Until the broker gets it, the messages stay in
-    // the queue and are redelivered if this process dies: at-least-once delivery.
-    const int rc = session.confirmMessages(&confirms);
+  void confirm(const bmqa::MessageConfirmationCookie& cookie) {
+    const int rc = session.confirmMessage(cookie);
     if (rc != 0) {
       throw std::runtime_error(
-          std::string("BlazingMQ: cannot confirm messages: ") +
+          std::string("BlazingMQ: cannot confirm a message: ") +
           bmqt::GenericResult::toAscii(static_cast<bmqt::GenericResult::Enum>(rc)));
     }
   }
@@ -86,8 +88,12 @@ struct BlazingMqEventReader::Impl {
   bmqa::Session session;
   bmqa::QueueId queue_id{1};
   std::string queue_uri;
-  // One PUSH event can carry many messages, but next() returns one event at a time.
-  std::deque<Event> pending;
+  // One PUSH event can carry many messages, but next() returns one event at a time. Nothing in
+  // here is confirmed yet, so if the reader goes away the broker redelivers all of it.
+  std::deque<std::pair<Event, bmqa::MessageConfirmationCookie>> pending;
+  // The last event next() handed out. It is confirmed on the next call to next() or when the
+  // reader is closed, because that is when we know the caller has finished with it.
+  std::optional<bmqa::MessageConfirmationCookie> returned;
   std::uint64_t malformed{0};
 };
 
@@ -113,12 +119,24 @@ BlazingMqEventReader::BlazingMqEventReader(const std::string& broker_uri,
 }
 
 BlazingMqEventReader::~BlazingMqEventReader() {
-  // Must not throw. Messages read but not confirmed stay in the queue for the next reader.
+  // Must not throw. A clean close means the caller is done with the last event, so confirm it,
+  // before closing the queue the cookie refers to. If that fails the event is redelivered,
+  // which at-least-once allows. Events still in `pending` were never returned and stay in the
+  // queue for the next reader.
+  if (impl_->returned) impl_->session.confirmMessage(*impl_->returned);
   impl_->session.closeQueueSync(&impl_->queue_id);
   impl_->session.stop();
 }
 
 std::optional<Event> BlazingMqEventReader::next(std::chrono::milliseconds timeout) {
+  // Being asked for another event means the caller has finished the previous one. Reset first:
+  // if the confirm fails we throw, and the broker will redeliver that event anyway.
+  if (impl_->returned) {
+    const bmqa::MessageConfirmationCookie cookie = *impl_->returned;
+    impl_->returned.reset();
+    impl_->confirm(cookie);
+  }
+
   using Clock = std::chrono::steady_clock;
   const Clock::time_point deadline = Clock::now() + timeout;
 
@@ -138,9 +156,11 @@ std::optional<Event> BlazingMqEventReader::next(std::chrono::milliseconds timeou
     impl_->read(messages);
   }
 
-  Event event = std::move(impl_->pending.front());
+  auto& [event, cookie] = impl_->pending.front();
+  impl_->returned = cookie;
+  std::optional<Event> out = std::move(event);
   impl_->pending.pop_front();
-  return event;
+  return out;
 }
 
 std::uint64_t BlazingMqEventReader::malformed() const noexcept { return impl_->malformed; }
