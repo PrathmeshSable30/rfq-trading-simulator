@@ -351,8 +351,10 @@ python -m sims.gateway_latency --exe build/Release/rfq_gateway --config build/ga
 | Bus | Publish p50 | Publish p99 | End-to-end p50 | End-to-end p99 | Lost |
 |---|---|---|---|---|---|
 | Kafka | 28 to 31 µs | 116 to 146 µs | 1.5 to 2.2 ms | 5.7 to 11.0 ms | 0 |
-| BlazingMQ, in-memory queue | 32 µs | 71 to 106 µs | 0.39 ms | 1.1 to 15.2 ms | 0 |
-| BlazingMQ, persistent queue | 32 to 33 µs | 66 to 112 µs | 0.38 to 0.39 ms | 1.2 to 2.1 ms | 0 |
+| BlazingMQ, in-memory queue | 58 to 60 µs | 194 to 291 µs | 0.99 to 1.26 ms | 3.0 to 7.7 ms | 0 |
+| BlazingMQ, persistent queue | 55 to 57 µs | 150 to 188 µs | 0.88 to 0.95 ms | 2.1 to 5.5 ms | 0 |
+
+The BlazingMQ rows are for the reader that confirms each event only after the caller is done with it. The earlier reader confirmed a whole PUSH batch as soon as it arrived, which lost the unread part of the batch if the consumer stopped. Run back to back on the same machine, that reader measured 26 to 35 µs publish p50 and 0.48 to 0.53 ms end-to-end p50 (one persistent run was an outlier at 8.5 ms), so at-least-once delivery roughly doubles the latency here. The Kafka row and the two tables below were measured before this change.
 
 **Raising the rate** (10 s per run, one run each). The table shows events lost, and the end-to-end p50.
 
@@ -372,10 +374,10 @@ python -m sims.gateway_latency --exe build/Release/rfq_gateway --config build/ga
 
 How to read these:
 
-- **At the gateway's load, publishing costs the same on both,** about 30 µs at p50. Both publishers hand the message to a client library that sends it on another thread.
-- **BlazingMQ delivers about four times faster at p50** (0.39 ms against 1.5 to 2.2 ms). Likely reasons, not separately measured: Kafka's producer waits up to `linger.ms=1` to batch and its consumer fetches in batches, while BlazingMQ's broker pushes messages to the consumer; and Kafka's traffic also crosses Docker's port forwarding (see the caveats). The p99 values vary a lot between runs on both, so they show the tail exists, not a precise winner.
+- **At the gateway's load, publishing is cheap on both,** 30 to 60 µs at p50. Both publishers hand the message to a client library that sends it on another thread. BlazingMQ's publish got slower with per-event confirms. A likely reason, not profiled: the consumer in the same process now sends one CONFIRM per event, and those compete with the publisher for the client library's threads and the broker.
+- **BlazingMQ still delivers faster at p50** (0.9 to 1.3 ms against 1.5 to 2.2 ms; about four times faster before per-event confirms). Likely reasons, not separately measured: Kafka's producer waits up to `linger.ms=1` to batch and its consumer fetches in batches, while BlazingMQ's broker pushes messages to the consumer; and Kafka's traffic also crosses Docker's port forwarding (see the caveats). The p99 values vary a lot between runs on both, so they show the tail exists, not a precise winner.
 - **The BlazingMQ losses come from the queue's size limit, not the broker's speed.** The test domains cap each queue at 1,000 messages. When the consumer falls even 1,000 messages behind, every further message is NACKed. Kafka keeps everything on disk until its retention time runs out, so a slow consumer only adds delay. The same limit explains the consumer-stopped result, for both domains. Raising the queue limits in the domain config would be needed to measure the broker's real throughput limit.
-- **The BlazingMQ consumer is the side that falls behind.** It reads synchronously, one event at a time, from a single thread. Its exact bottleneck has not been profiled.
+- **The BlazingMQ consumer is the side that falls behind.** It reads synchronously, one event at a time, from a single thread, and confirms each event separately. Its exact bottleneck has not been profiled.
 - **Kafka deletes by retention, BlazingMQ by confirmation.** Kafka is a log: everything is kept for a set time and every consumer group reads all of it. BlazingMQ is a queue: a message is gone once a consumer confirms it, and a full queue rejects new messages.
 
 Setup and caveats:

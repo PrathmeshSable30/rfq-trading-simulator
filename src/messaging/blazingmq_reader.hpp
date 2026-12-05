@@ -21,15 +21,23 @@ class BlazingMqEventReader {
   // Throws std::runtime_error if the session does not start or the queue does not open.
   BlazingMqEventReader(const std::string& broker_uri, const std::string& queue_uri);
 
-  // Closes the queue and stops the session. Must not throw.
+  // Confirms the last event returned by next(), then closes the queue and stops the session.
+  // Events the broker pushed but next() never returned are not confirmed, so the broker
+  // redelivers them to the next reader. Must not throw.
   ~BlazingMqEventReader();
 
   BlazingMqEventReader(const BlazingMqEventReader&) = delete;
   BlazingMqEventReader& operator=(const BlazingMqEventReader&) = delete;
 
   // Returns the next event, waiting up to `timeout`; returns nullopt if none arrived in time.
-  // Every message is confirmed after it is read, so the broker can delete it from the queue.
-  // A message that is not a valid event is confirmed too, counted in malformed(), and skipped.
+  //
+  // Delivery is at-least-once. An event is confirmed (and deleted by the broker) only when the
+  // caller is done with it: at the next call to next(), or when the reader is closed. If the
+  // process dies before that, the event is delivered again, so callers must handle duplicates.
+  // Throws std::runtime_error if the previous event cannot be confirmed; it is then redelivered.
+  //
+  // A message that is not a valid event is confirmed at once, counted in malformed(), and
+  // skipped.
   std::optional<Event> next(std::chrono::milliseconds timeout);
 
   // Messages that could not be decoded as an event.
